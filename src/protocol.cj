@@ -2,15 +2,9 @@ package lanchat
 
 import std.collection.*
 import std.net.*
+import std.time.*
+import std.unicode.*
 import stdx.encoding.json.*
-
-/*
- * v1 协议：TCP 上每行一个 UTF-8 JSON 对象；LF 分帧，兼容 CRLF。
- * 本文件集中处理字段校验、JSON 和分帧。未实现的函数会显式报错。
- */
-public func todo(what: String): Unit {
-    throw Exception("TODO: not implemented: " + what)
-}
 
 /* 客户端请求 */
 public let MSG_LOGIN = "login"
@@ -44,47 +38,191 @@ public let MAX_USER_LEN = 16
 public let MIN_PASS_LEN = 6
 public let MAX_PASS_LEN = 64
 
-/* 字段格式由协议模块统一校验；服务端不能信任客户端提交的 from。 */
-public func validUsername(s: String): Bool { throw Exception("TODO: not implemented: validUsername") }
-public func validPassword(s: String): Bool { throw Exception("TODO: not implemented: validPassword") }
-public func validText(s: String): Bool { throw Exception("TODO: not implemented: validText") }
-
-/* decode 和必填字段读取失败时抛协议错误；可选字段缺失时返回 None。 */
-public func encode(obj: JsonObject): String { throw Exception("TODO: not implemented: encode") }
-public func decode(line: String): JsonObject { throw Exception("TODO: not implemented: decode") }
-public func newMsg(typ: String): JsonObject { throw Exception("TODO: not implemented: newMsg") }
-public func putStr(o: JsonObject, key: String, value: String): Unit { todo("putStr") }
-public func putInt(o: JsonObject, key: String, value: Int64): Unit { todo("putInt") }
-public func putStrArray(o: JsonObject, key: String, values: ArrayList<String>): Unit {
-    todo("putStrArray")
-}
-public func getStr(o: JsonObject, key: String): String { throw Exception("TODO: not implemented: getStr") }
-public func getOptStr(o: JsonObject, key: String): Option<String> {
-    throw Exception("TODO: not implemented: getOptStr")
+public class ProtocolError <: Exception {
+    public init(message: String) { super(message) }
 }
 
-/* 每条连接持有一个读缓冲，正确处理半包、粘包与跨读取的 UTF-8。 */
-public class LineReader {
-    private let socket: TcpSocket
-    private let pending = ArrayList<Byte>()
+public class FrameError <: Exception {
+    public init(message: String) { super(message) }
+}
 
-    public init(socket: TcpSocket) { this.socket = socket }
+public func validUsername(s: String): Bool {
+    let bytes = s.toArray()
+    if (bytes.size < MIN_USER_LEN || bytes.size > MAX_USER_LEN) { return false }
+    for (b in bytes) {
+        if (!(b >= 65 && b <= 90 || b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 95)) {
+            return false
+        }
+    }
+    return true
+}
 
-    /* EOF 返回 None；超长、非法 UTF-8 等输入抛协议错误。 */
-    public func read(): Option<String> {
-        throw Exception("TODO: not implemented: LineReader.read")
+private func runeCount(s: String): Int64 {
+    var count = 0
+    for (_ in s.runes()) { count++ }
+    return count
+}
+
+public func validPassword(s: String): Bool {
+    let count = runeCount(s)
+    return count >= MIN_PASS_LEN && count <= MAX_PASS_LEN
+}
+
+public func validText(s: String): Bool {
+    for (r in s.runes()) {
+        if (r < r' ' && r != r'\n' && r != r'\r' && r != r'\t') { return false }
+    }
+    return !s.trim().isEmpty() && runeCount(s) <= MAX_TEXT_LEN
+}
+
+public func encode(obj: JsonObject): String { return obj.toString() }
+
+public func decode(line: String): JsonObject {
+    try {
+        return JsonValue.fromStr(line).asObject()
+    } catch (_: Exception) {
+        throw ProtocolError("无效 JSON 对象")
     }
 }
 
-/* 写出 UTF-8 JSON 文本并追加一个 LF；失败抛连接错误。 */
-public func writeLine(sock: TcpSocket, text: String): Unit { todo("writeLine") }
+public func newMsg(typ: String): JsonObject {
+    let obj = JsonObject()
+    putStr(obj, "type", typ)
+    return obj
+}
 
-public func nowSeconds(): Int64 { throw Exception("TODO: not implemented: nowSeconds") }
-public func loginOkMsg(username: String): JsonObject { throw Exception("TODO: not implemented: loginOkMsg") }
-public func userListMsg(users: ArrayList<String>): JsonObject { throw Exception("TODO: not implemented: userListMsg") }
-public func errMsg(code: Int64, message: String): JsonObject { throw Exception("TODO: not implemented: errMsg") }
-public func systemMsg(text: String): JsonObject { throw Exception("TODO: not implemented: systemMsg") }
-public func roomMsg(from: String, text: String): JsonObject { throw Exception("TODO: not implemented: roomMsg") }
+public func putStr(o: JsonObject, key: String, value: String): Unit {
+    o.put(key, JsonString(value))
+}
+
+public func putInt(o: JsonObject, key: String, value: Int64): Unit {
+    o.put(key, JsonInt(value))
+}
+
+public func putStrArray(o: JsonObject, key: String, values: ArrayList<String>): Unit {
+    let array = JsonArray()
+    for (value in values) { array.add(JsonString(value)) }
+    o.put(key, array)
+}
+
+public func getStr(o: JsonObject, key: String): String {
+    return getOptStr(o, key) ?? throw ProtocolError("缺少字段 ${key}")
+}
+
+public func getOptStr(o: JsonObject, key: String): Option<String> {
+    match (o.get(key)) {
+        case None => return None
+        case Some(value) =>
+            try {
+                return Some(value.asString().getValue())
+            } catch (_: Exception) {
+                throw ProtocolError("字段 ${key} 必须是字符串")
+            }
+    }
+}
+
+func strictUtf8(bytes: Array<Byte>): String {
+    try {
+        return String.fromUtf8(bytes)
+    } catch (_: IllegalArgumentException) {
+        throw FrameError("无效 UTF-8")
+    }
+}
+
+/* Each reader owns its chunk and keeps any bytes following a complete frame. */
+public class LineReader {
+    private let socket: TcpSocket
+    private let pending = ArrayList<Byte>()
+    private let chunk = Array<Byte>(4096, repeat: 0)
+    private var position = 0
+    private var limit = 0
+
+    public init(socket: TcpSocket) { this.socket = socket }
+
+    public func read(deadline: MonoTime): Option<String> {
+        var remaining = deadline - MonoTime.now()
+        while (remaining > Duration.Zero) {
+            if (position == limit) {
+                socket.readTimeout = remaining
+                limit = socket.read(chunk)
+                position = 0
+                if (limit == 0) { return None }
+            }
+            while (position < limit) {
+                let b = chunk[position]
+                position++
+                if (b == 10) {
+                    let hasCR = pending.size > 0 && pending[pending.size - 1] == 13
+                    let size = if (hasCR) { pending.size - 1 } else { pending.size }
+                    let bytes = Array<Byte>(size, { i => pending[i] })
+                    pending.clear()
+                    if (size > 0) { return Some(strictUtf8(bytes)) }
+                    break
+                }
+                if (pending.size >= MAX_LINE_SIZE && (pending.size > MAX_LINE_SIZE || b != 13)) {
+                    throw FrameError("消息帧超过 64 KiB")
+                }
+                pending.add(b)
+            }
+            remaining = deadline - MonoTime.now()
+        }
+        throw FrameError("连接读取超时")
+    }
+}
+
+public func writeLine(sock: TcpSocket, text: String): Unit {
+    let bytes = text.toArray()
+    if (bytes.size > MAX_LINE_SIZE) { throw FrameError("消息帧超过 64 KiB") }
+    sock.write((text + "\n").toArray())
+}
+
+public func nowSeconds(): Int64 { return DateTime.now().toUnixTimeStamp().toSeconds() }
+
+public func loginOkMsg(username: String): JsonObject {
+    let obj = newMsg(MSG_LOGIN_OK)
+    putStr(obj, "username", username)
+    putStr(obj, "room", DEFAULT_ROOM)
+    return obj
+}
+
+public func userListMsg(users: ArrayList<String>): JsonObject {
+    let obj = newMsg(MSG_USER_LIST)
+    putStr(obj, "room", DEFAULT_ROOM)
+    putStrArray(obj, "users", users)
+    return obj
+}
+
+public func errMsg(code: Int64, message: String): JsonObject {
+    let obj = newMsg(MSG_ERROR)
+    putInt(obj, "code", code)
+    putStr(obj, "message", message)
+    return obj
+}
+
+public func systemMsg(text: String): JsonObject {
+    let obj = newMsg(MSG_SYSTEM)
+    putStr(obj, "text", text)
+    putInt(obj, "ts", nowSeconds())
+    return obj
+}
+
+private func chatMsg(scope: String, from: String, text: String): JsonObject {
+    let obj = newMsg(MSG_MESSAGE)
+    putStr(obj, "scope", scope)
+    putStr(obj, "from", from)
+    putStr(obj, "text", text)
+    putInt(obj, "ts", nowSeconds())
+    return obj
+}
+
+public func roomMsg(from: String, text: String): JsonObject {
+    let obj = chatMsg(SCOPE_ROOM, from, text)
+    putStr(obj, "room", DEFAULT_ROOM)
+    return obj
+}
+
 public func privateMsg(from: String, to: String, text: String): JsonObject {
-    throw Exception("TODO: not implemented: privateMsg")
+    let obj = chatMsg(SCOPE_PRIVATE, from, text)
+    putStr(obj, "to", to)
+    return obj
 }

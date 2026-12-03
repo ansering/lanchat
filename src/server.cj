@@ -1,66 +1,216 @@
 package lanchat
 
 import std.collection.*
+import std.env.*
 import std.net.*
+import std.sort.*
 import std.sync.*
+import std.time.*
 import stdx.encoding.json.*
 
-/* 一条 TCP 连接对应一个 Session；name 为空表示尚未登录。 */
-public class Session {
-    public let socket: TcpSocket
-    public let reader: LineReader
-    public var name: String = ""
-    public var lastSeen: Int64 = 0
-    public let writeLock = Mutex()
+class Session {
+    let socket: TcpSocket
+    let reader: LineReader
+    var name = ""
+    var ready = false
+    let writeLock = Mutex()
 
-    public init(socket: TcpSocket) {
+    init(socket: TcpSocket) {
         this.socket = socket
         this.reader = LineReader(socket)
     }
-    public func authenticated(): Bool { return !this.name.isEmpty() }
 }
 
-/*
- * 服务端只维护一个公共频道 general，成员就是在线表中的会话。
- * stateLock 保护 sessions；持锁时不做 socket I/O。发送用会话 writeLock。
- */
 public class Server {
     private let port: UInt16
+    private let bindAddress: String
     private let accounts: AccountStore
     private let sessions = HashMap<String, Session>()
     private let stateLock = Mutex()
 
-    public init(port: UInt16, accounts: AccountStore) {
+    public init(port: UInt16, accounts: AccountStore, bindAddress!: String = "0.0.0.0") {
         this.port = port
+        this.bindAddress = bindAddress
         this.accounts = accounts
     }
 
-    /* load 账号 → bind/accept → 每个连接独立处理；启动失败必须报错。 */
-    public func run(): Unit { todo("Server.run") }
-
-    /* 逐行读取、解码、分发；无论正常退出或异常均在 finally 中 cleanup。 */
-    private func handleClient(sock: TcpSocket): Unit { todo("Server.handleClient") }
-
-    /* 登录前仅允许 login/ping；未知 type 返回 1006，连接错误不结束监听。 */
-    private func dispatch(sess: Session, msg: JsonObject): Unit { todo("Server.dispatch") }
-
-    /* 验证预建账号；重复登录时新会话生效，旧会话关闭。 */
-    private func handleLogin(sess: Session, msg: JsonObject): Unit { todo("Server.handleLogin") }
-
-    /* 在线名单及文字消息；发送者身份一律取 sess.name。 */
-    private func handleWho(sess: Session): Unit { todo("Server.handleWho") }
-    private func handleSendRoom(sess: Session, msg: JsonObject): Unit {
-        todo("Server.handleSendRoom")
+    public func run(): Unit {
+        accounts.load()
+        let listener = TcpServerSocket(bindAt: IPSocketAddress(bindAddress, port))
+        listener.bind()
+        println("LAN Chat 正在监听 ${listener.localAddress}")
+        getStdOut().flush()
+        try {
+            while (true) {
+                let socket = listener.accept()
+                spawn { => handleClient(socket) }
+            }
+        } finally {
+            listener.close()
+        }
     }
-    private func handleSendPrivate(sess: Session, msg: JsonObject): Unit {
-        todo("Server.handleSendPrivate")
+
+    private func handleClient(socket: TcpSocket): Unit {
+        let session = Session(socket)
+        try {
+            socket.writeTimeout = Duration.second * 3
+            var deadline = MonoTime.now() + Duration.second * 60
+            while (let Some(line) <- session.reader.read(deadline)) {
+                try {
+                    if (dispatch(session, decode(line))) {
+                        deadline = MonoTime.now() + Duration.second * 60
+                    }
+                } catch (error: ProtocolError) {
+                    send(session, errMsg(ERR_PROTOCOL_ERROR, error.message))
+                }
+            }
+        } catch (_: SocketException) {
+            // The affected session is removed below.
+        } catch (_: FrameError) {
+            // Framing failures end the connection.
+        } catch (error: Exception) {
+            println("处理客户端连接时出错：${error.message}")
+            deliver(session, errMsg(ERR_INTERNAL_ERROR, "服务器内部错误"))
+        } finally {
+            cleanup(session)
+        }
     }
-    private func handlePing(sess: Session): Unit { todo("Server.handlePing") }
 
-    /* 先从在线表复制目标并释放 stateLock，然后逐连接发送。 */
-    private func broadcast(msg: JsonObject): Unit { todo("Server.broadcast") }
-    private func send(sess: Session, msg: JsonObject): Unit { todo("Server.send") }
+    private func dispatch(session: Session, msg: JsonObject): Bool {
+        let typ = getStr(msg, "type")
+        if (typ == MSG_LOGIN) {
+            if (!session.name.isEmpty()) { throw ProtocolError("当前连接已登录") }
+            handleLogin(session, msg)
+            return true
+        }
+        if (typ == MSG_PING) {
+            send(session, newMsg(MSG_PONG))
+            return true
+        }
+        if (typ != MSG_WHO && typ != MSG_SEND_ROOM && typ != MSG_SEND_PRIVATE) {
+            throw ProtocolError("未知消息类型")
+        }
+        let online = synchronized(stateLock) { session.ready && isCurrent(session) }
+        if (!online) {
+            send(session, errMsg(ERR_NOT_AUTHENTICATED, "请先登录"))
+            return true
+        }
+        match (typ) {
+            case value where value == MSG_WHO =>
+                let users = synchronized(stateLock) {
+                    if (!isCurrent(session)) { return false }
+                    let names = ArrayList<String>()
+                    for ((name, target) in sessions) {
+                        if (target.ready) { names.add(name) }
+                    }
+                    names
+                }
+                sort(users)
+                send(session, userListMsg(users))
+            case value where value == MSG_SEND_ROOM =>
+                if ((getOptStr(msg, "room") ?? DEFAULT_ROOM) != DEFAULT_ROOM) {
+                    throw ProtocolError("未知公共频道")
+                }
+                let text = messageText(msg)
+                let targets = synchronized(stateLock) {
+                    if (!isCurrent(session)) { return false }
+                    snapshot()
+                }
+                broadcast(targets, roomMsg(session.name, text))
+            case _ =>
+                let name = getStr(msg, "to")
+                if (!validUsername(name)) { throw ProtocolError("无效的私信目标") }
+                let text = messageText(msg)
+                let target = synchronized(stateLock) {
+                    if (!isCurrent(session)) { return false }
+                    match (sessions.get(name)) {
+                        case Some(peer) where peer.ready => Some(peer)
+                        case _ => Option<Session>.None
+                    }
+                }
+                if (let Some(peer) <- target) {
+                    let event = privateMsg(session.name, name, text)
+                    if (!refEq(peer, session)) { deliver(peer, event) }
+                    send(session, event)
+                } else {
+                    send(session, errMsg(ERR_USER_OFFLINE, "对方当前离线"))
+                }
+        }
+        return true
+    }
 
-    /* 仅当在线表仍指向 sess 时删除，避免旧连接清理误删新登录。 */
-    private func cleanup(sess: Session): Unit { todo("Server.cleanup") }
+    private func messageText(msg: JsonObject): String {
+        let text = getStr(msg, "text")
+        if (!validText(text)) { throw ProtocolError("消息须为 1–2000 个字符，不能全为空白或含无效控制字符") }
+        return text
+    }
+
+    private func handleLogin(session: Session, msg: JsonObject): Unit {
+        let name = getStr(msg, "username")
+        let password = getStr(msg, "password")
+        if (!accounts.verify(name, password)) {
+            send(session, errMsg(ERR_BAD_CREDENTIALS, "账号或密码错误，或账号已禁用"))
+            return
+        }
+
+        session.name = name
+        let previous = synchronized(stateLock) {
+            let old = sessions.get(name)
+            sessions[name] = session
+            old
+        }
+        if (let Some(old) <- previous) { old.socket.close() }
+        send(session, loginOkMsg(name))
+        let targets = synchronized(stateLock) {
+            if (!isCurrent(session)) { return }
+            session.ready = true
+            snapshot()
+        }
+        broadcast(targets, systemMsg("${name} 已上线"))
+    }
+
+    // Call with stateLock held.
+    private func isCurrent(session: Session): Bool {
+        if (let Some(current) <- sessions.get(session.name)) {
+            return refEq(current, session)
+        }
+        return false
+    }
+
+    // Call with stateLock held.
+    private func snapshot(): ArrayList<Session> {
+        let targets = ArrayList<Session>()
+        for ((_, target) in sessions) {
+            if (target.ready) { targets.add(target) }
+        }
+        return targets
+    }
+
+    private func send(session: Session, msg: JsonObject): Unit {
+        synchronized(session.writeLock) {
+            writeLine(session.socket, encode(msg))
+        }
+    }
+
+    private func deliver(session: Session, msg: JsonObject): Unit {
+        try {
+            send(session, msg)
+        } catch (_: SocketException) {
+            session.socket.close()
+        }
+    }
+
+    private func broadcast(targets: ArrayList<Session>, msg: JsonObject): Unit {
+        for (target in targets) { deliver(target, msg) }
+    }
+
+    private func cleanup(session: Session): Unit {
+        session.socket.close()
+        let targets = synchronized(stateLock) {
+            if (!isCurrent(session)) { return }
+            sessions.remove(session.name)
+            snapshot()
+        }
+        broadcast(targets, systemMsg("${session.name} 已下线"))
+    }
 }

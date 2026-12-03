@@ -1,55 +1,96 @@
 package lanchat
 
 import std.collection.*
+import std.fs.*
+import std.random.*
+import std.sort.*
+import stdx.encoding.base64.*
+import stdx.encoding.json.*
 
-/* 持久化记录；算法和参数随记录保存，以便日后验证旧账号。 */
-public class AccountRecord {
-    public let username: String
-    public var enabled: Bool
-    public let salt: String
-    public let verifier: String
-    public let kdf: String
-    public let iterations: Int64
+private let KDF = "sha256-salted"
 
-    public init(username: String, enabled: Bool, salt: String,
-        verifier: String, kdf: String, iterations: Int64) {
-        this.username = username
-        this.enabled = enabled
-        this.salt = salt
-        this.verifier = verifier
-        this.kdf = kdf
-        this.iterations = iterations
-    }
-}
-
-public class AccountSummary {
-    public let username: String
-    public let enabled: Bool
-
-    public init(username: String, enabled: Bool) {
-        this.username = username
-        this.enabled = enabled
-    }
-}
-
-/* 管理命令在停服后使用；运行中的服务端只调用 load 和 verify。 */
+// Keep complete records so resetting one legacy password preserves the other accounts.
 public class AccountStore {
     private let path: String
-    private let records = HashMap<String, AccountRecord>()
+    private let records = HashMap<String, JsonObject>()
 
     public init(path: String) { this.path = path }
 
-    /* 文件不存在、损坏或读取失败时必须报错；只有 add 可创建新文件。 */
-    public func load(): Unit { todo("AccountStore.load") }
+    public func load(): Unit {
+        if (!exists(path)) { throw Exception("请先使用 account add 创建账号") }
+        let root = decode(strictUtf8(File.readFrom(path)))
+        for (item in root.get("accounts").getOrThrow().asArray().getItems()) {
+            let record = item.asObject()
+            records[getStr(record, "username")] = record
+        }
+    }
 
-    /* add/reset 负责安全随机盐、密码派生及原子写入。 */
-    public func add(username: String, password: String): Unit { todo("AccountStore.add") }
-    public func reset(username: String, password: String): Unit { todo("AccountStore.reset") }
-    public func disable(username: String): Unit { todo("AccountStore.disable") }
-    public func list(): ArrayList<AccountSummary> { throw Exception("TODO: not implemented: AccountStore.list") }
+    public func add(name: String, password: String): Unit {
+        if (!validUsername(name)) { throw Exception("用户名须为 3–16 位字母、数字或下划线") }
+        if (exists(path)) { load() }
+        if (records.contains(name)) { throw Exception("账号已存在") }
+        writePassword(name, password, true)
+    }
 
-    /* 不向调用方区分用户名不存在、停用和口令错误。 */
-    public func verify(username: String, password: String): Bool {
-        throw Exception("TODO: not implemented: AccountStore.verify")
+    public func reset(name: String, password: String): Unit {
+        writePassword(name, password, isEnabled(find(name)))
+    }
+
+    private func writePassword(name: String, password: String, enabled: Bool): Unit {
+        if (!validPassword(password)) { throw Exception("密码须为 6–64 个字符") }
+        let record = JsonObject()
+        putStr(record, "username", name)
+        record.put("enabled", JsonBool(enabled))
+        let salt = Array<Byte>(16, repeat: 0)
+        Random().nextBytes(salt)
+        putStr(record, "kdf", KDF)
+        putStr(record, "salt", toBase64String(salt))
+        putStr(record, "verifier", verifier(salt, password))
+        records[name] = record
+        save()
+    }
+
+    private func verifier(salt: Array<Byte>, password: String): String {
+        return toBase64String(sha256(salt.concat(password.toArray())))
+    }
+
+    public func setEnabled(name: String, enabled: Bool): Unit {
+        find(name).put("enabled", JsonBool(enabled))
+        save()
+    }
+
+    public func list(): Unit {
+        let names = ArrayList<String>(records.keys())
+        sort(names)
+        for (name in names) {
+            let status = if (isEnabled(records[name])) { "enabled" } else { "disabled" }
+            println("${name} ${status}")
+        }
+    }
+
+    private func isEnabled(record: JsonObject): Bool {
+        return record.get("enabled").getOrThrow().asBool().getValue()
+    }
+
+    public func verify(name: String, password: String): Bool {
+        if (!validUsername(name) || !validPassword(password)) { return false }
+        let record = records.get(name) ?? return false
+        if (!isEnabled(record) || getStr(record, "kdf") != KDF) { return false }
+        let salt = fromBase64String(getStr(record, "salt")).getOrThrow()
+        return verifier(salt, password) == getStr(record, "verifier")
+    }
+
+    private func find(name: String): JsonObject {
+        return records.get(name) ?? throw Exception("账号不存在")
+    }
+
+    private func save(): Unit {
+        let entries = JsonArray()
+        for ((_, record) in records) { entries.add(record) }
+        let root = JsonObject()
+        root.put("accounts", entries)
+        let directory = Path(path).parent
+        if (!exists(directory)) { Directory.create(directory) }
+        File.writeTo(path, root.toString().toArray())
     }
 }

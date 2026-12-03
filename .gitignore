@@ -1,3 +1,7 @@
 data/
 local-libs/
 target/
+ui/target/
+__pycache__/
+.vscode/
+~$*

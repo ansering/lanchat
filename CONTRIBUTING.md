@@ -56,8 +56,8 @@ git diff --check
 代码改动应按[开发方案](docs/DEVELOPMENT_PLAN.md)配置仓颉环境，并在当前阶段可运行时执行：
 
 ```sh
-cjpm check
-cjpm build
+node ./scripts/build-windows.mjs
+node ./tests/windows_smoke.mjs
 ```
 
 尚未实现的功能或尚未通过的阶段，需在 PR 中如实说明；编译通过不等于聊天功能已通过验收。提交时明确列出本次要上传的文件：
